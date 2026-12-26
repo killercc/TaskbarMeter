@@ -1,6 +1,7 @@
 #include "sensors.h"
 #include "display.h"
 #include "taskbar.h"
+#include "tray.h"
 #include <wtsapi32.h>
 
 namespace {
@@ -10,7 +11,7 @@ HWND controller = nullptr;
 
 struct Options {
     int interval = 2000;
-    int left = 144;
+    int left = defaultLeftDip;
     bool gpu = true;
     bool embedded = true;
 
@@ -25,7 +26,7 @@ struct Options {
             return static_cast<int>(GetPrivateProfileIntW(L"Meter", key, fallback, path));
         };
         interval = std::clamp(setting(L"IntervalMs", 2000), 1000, 10000);
-        left = std::clamp(setting(L"LeftDip", 144), 0, 4096);
+        left = std::clamp(setting(L"LeftDip", defaultLeftDip), 0, 4096);
         gpu = setting(L"GPU", 1) != 0;
         wchar_t mode[32]{};
         GetPrivateProfileStringW(L"Meter", L"Host", L"Child", mode, ARRAYSIZE(mode), path);
@@ -36,10 +37,12 @@ struct Options {
 struct App {
     Options options;
     Display display;
+    Tray tray;
     Sensors sensors;
     Gpu graphics;
     bool light = false, locked = false, off = false, suspended = false;
     bool visible = false, failedGpu = false;
+    bool userPaused = false;
     UINT taskbarCreated = 0;
     UINT armedMs = 0;
     U64 nextSample = 0, nextGpu = 0;
@@ -74,8 +77,18 @@ struct App {
         failedGpu = false;
     }
 
+    void setPaused(bool paused) {
+        if (userPaused == paused) return;
+        userPaused = paused;
+        if (paused) graphics.close();
+        failedGpu = false;
+        nextGpu = 0;
+        update(true);
+        tray.show(controller, userPaused);
+    }
+
     void update(bool event) {
-        if (locked || off || suspended) { pause(true); return; }
+        if (userPaused || locked || off || suspended) { pause(true); return; }
         const auto bar = primaryBar();
         if (!bar.handle || isFullscreen(GetForegroundWindow(),
                 MonitorFromWindow(bar.handle, MONITOR_DEFAULTTONEAREST))) {
@@ -119,18 +132,31 @@ struct App {
 } app;
 
 void CALLBACK foregroundChange(HWINEVENTHOOK, DWORD, HWND, LONG, LONG, DWORD, DWORD) {
-    if (controller && !app.locked && !app.off && !app.suspended)
+    if (controller && !app.userPaused && !app.locked && !app.off && !app.suspended)
         PostMessageW(controller, refresh, 0, 0);
 }
 
 LRESULT CALLBACK windowProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     if (app.taskbarCreated && msg == app.taskbarCreated) {
+        app.tray.show(hwnd, app.userPaused);
         PostMessageW(hwnd, refresh, 0, 0);
         return 0;
     }
     switch (msg) {
+    case trayCallback:
+        app.tray.handle(wp, lp, app.userPaused);
+        return 0;
+    case WM_COMMAND:
+        switch (LOWORD(wp)) {
+        case pauseMonitor: app.setPaused(true); break;
+        case resumeMonitor: app.setPaused(false); break;
+        case reloadOptions: PostMessageW(hwnd, reload, 0, 0); break;
+        case exitProgram: PostMessageW(hwnd, WM_CLOSE, 0, 0); break;
+        }
+        return 0;
     case WM_TIMER:
         if (wp == timerId) app.update(false);
+        if (wp == trayRetry) app.tray.show(hwnd, app.userPaused);
         return 0;
     case WM_SETTINGCHANGE:
     case WM_THEMECHANGED:
@@ -143,6 +169,7 @@ LRESULT CALLBACK windowProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         }
         [[fallthrough]];
     case WM_DPICHANGED:
+        if (msg == WM_DPICHANGED) app.tray.show(hwnd, app.userPaused);
         PostMessageW(hwnd, refresh, 0, 0);
         return 0;
     case reload:
@@ -171,6 +198,7 @@ LRESULT CALLBACK windowProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         PostMessageW(hwnd, refresh, 0, 0);
         return TRUE;
     case WM_DESTROY:
+        app.tray.remove();
         app.schedule(0);
         if (app.focusHook) UnhookWinEvent(app.focusHook);
         if (app.displayNotify) UnregisterPowerSettingNotification(app.displayNotify);
@@ -215,6 +243,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR args, int) {
     app.focusHook = SetWinEventHook(EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND,
         nullptr, foregroundChange, 0, 0, WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS);
     app.configure();
+    app.tray.show(controller, app.userPaused);
     app.update(false);
     MSG msg{};
     while (GetMessageW(&msg, nullptr, 0, 0) > 0) {

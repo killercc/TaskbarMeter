@@ -77,6 +77,8 @@ inline Rate formatRate(bool known, U64 bytes) {
     return r;
 }
 
+// Leave space for the full Widgets hit target (about 158 DIP), including hover.
+constexpr int defaultLeftDip = 176;
 constexpr int panelHeight = 40;
 constexpr int gpuColumn = 107;
 constexpr int fullWidth = 314;

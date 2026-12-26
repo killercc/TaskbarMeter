@@ -1,5 +1,6 @@
 #include "sensors.h"
 #include "display.h"
+#include "tray.h"
 #include <dwmapi.h>
 #include "surface.h"
 #include "taskbar.h"
@@ -10,6 +11,25 @@
 using namespace meter;
 static int failures = 0;
 #define CHECK(test) do { if (!(test)) { std::printf("FAIL line %d: %s\n", __LINE__, #test); ++failures; } } while(false)
+
+static void menuTests() {
+    const DWORD before = GetGuiResources(GetCurrentProcess(), GR_USEROBJECTS);
+    for (const bool paused : {false, true}) {
+        HMENU menu = makeTrayMenu(paused);
+        CHECK(menu);
+        if (!menu) return;
+        CHECK(GetMenuItemCount(menu) == 4);
+        CHECK(GetMenuItemID(menu,0) == (paused ? resumeMonitor : pauseMonitor));
+        CHECK(GetMenuItemID(menu,1) == reloadOptions);
+        CHECK(GetMenuState(menu,2,MF_BYPOSITION) & MF_SEPARATOR);
+        CHECK(GetMenuItemID(menu,3) == exitProgram);
+        wchar_t label[64]{};
+        CHECK(GetMenuStringW(menu,0,label,ARRAYSIZE(label),MF_BYPOSITION) > 0);
+        CHECK(wcsstr(label,paused ? L"恢复监控" : L"暂停监控"));
+        CHECK(DestroyMenu(menu));
+    }
+    CHECK(GetGuiResources(GetCurrentProcess(), GR_USEROBJECTS) <= before + 1);
+}
 
 static void calculations() {
     CHECK(percent(0, 0) == unknown);
@@ -44,8 +64,12 @@ static void calculations() {
 }
 
 static void renderTests() {
-    const auto local = fit(0, 2076, 84, 1337, 168, 144, true);
-    CHECK(local && local.x == 252 && local.y == 2083 && local.gpu);
+    const auto local = fit(0, 2076, 84, 1337, 168, defaultLeftDip, true);
+    CHECK(local && local.x == 308 && local.y == 2083 && local.gpu);
+    // At 175% the Widgets button ends at x=277, well beyond its weather text.
+    CHECK(local.x - 277 >= px(16, 168));
+    CHECK(local.x + local.width + px(12, 168) <= 1337);
+    CHECK(fit(0, 2076, 84, 1337, 168, 144, true).x == 252);
     CHECK(local.width == 550 && local.height == 70);
     CHECK(!fit(0,0,48,0,96,144,true));
     CHECK(!fit(0,0,48,350,96,144,true));
@@ -345,6 +369,84 @@ static void hostTest() {
     std::printf("parent move/hide/show, parent replacement and pause: %d failure(s)\n",failures);
 }
 
+static bool findTrayIcon(HWND control, RECT& rect) {
+    NOTIFYICONIDENTIFIER id{};
+    id.cbSize = sizeof(id);
+    id.hWnd = control;
+    id.uID = trayId;
+    const HRESULT result = Shell_NotifyIconGetRect(&id,&rect);
+    std::printf("tray result=0x%lx rect=(%ld,%ld,%ld,%ld)\n",result,rect.left,rect.top,rect.right,rect.bottom);
+    if (SUCCEEDED(result) && !IsRectEmpty(&rect)) {
+        const int width = rect.right - rect.left, height = rect.bottom - rect.top;
+        if (width > 256 || height > 256) return false;
+        HDC screen = GetDC(nullptr);
+        HDC dc = CreateCompatibleDC(screen);
+        HBITMAP bmp = CreateCompatibleBitmap(screen,width,height);
+        auto old = SelectObject(dc,bmp);
+        int cyan = 0, amber = 0;
+        if (BitBlt(dc,0,0,width,height,screen,rect.left,rect.top,SRCCOPY | CAPTUREBLT)) {
+            for (int y=0; y<height; ++y) for (int x=0; x<width; ++x) {
+                const COLORREF pixel = GetPixel(dc,x,y);
+                const auto r = GetRValue(pixel), g = GetGValue(pixel), b = GetBValue(pixel);
+                if (r >= 70 && r <= 90 && g >= 186 && g <= 238 && b >= 216) ++cyan;
+                if (r >= 245 && g >= 183 && g <= 203 && b >= 70 && b <= 90) ++amber;
+            }
+        }
+        SelectObject(dc,old);
+        DeleteObject(bmp);
+        DeleteDC(dc);
+        ReleaseDC(nullptr,screen);
+        std::printf("tray pixels: cyan=%d amber=%d\n",cyan,amber);
+    }
+    return SUCCEEDED(result);
+}
+
+// Send only TaskbarMeter's own callback messages. Do not send system mouse input.
+static void trayTest(bool exitAfter) {
+    HWND ctl = FindWindowW(controlClass,nullptr);
+    RECT icon{};
+    if (!ctl || !findTrayIcon(ctl,icon)) { CHECK(false); return; }
+    if (exitAfter) {
+        CHECK(PostMessageW(ctl,WM_COMMAND,exitProgram,0));
+        CHECK(waitUntil([&]{ return !IsWindow(ctl); }));
+        CHECK(!findTrayIcon(ctl,icon));
+        return;
+    }
+    auto panel = []() {
+        HWND bar = FindWindowW(L"Shell_TrayWnd",nullptr);
+        return (bar && FindWindowExW(bar,nullptr,panelClass,nullptr)) || FindWindowW(panelClass,nullptr);
+    };
+    if (!panel()) { CHECK(false); return; }
+    const auto thread = GetWindowThreadProcessId(ctl,nullptr);
+    auto menuVisible = [&] {
+        GUITHREADINFO state{};
+        state.cbSize = sizeof(state);
+        return GetGUIThreadInfo(thread,&state) && (state.flags & GUI_INMENUMODE);
+    };
+    const auto point = MAKELPARAM((icon.left + icon.right) / 2,(icon.top + icon.bottom) / 2);
+    CHECK(PostMessageW(ctl,trayCallback,point,MAKELPARAM(WM_CONTEXTMENU,trayId)));
+    const bool opened = waitUntil(menuVisible);
+    CHECK(opened);
+    CHECK(PostMessageW(ctl,WM_CANCELMODE,0,0));
+    CHECK(waitUntil([&]{return !menuVisible();}));
+    CHECK(PostMessageW(ctl,WM_COMMAND,pauseMonitor,0));
+    CHECK(waitUntil([&]{return !panel();}));
+    CHECK(PostMessageW(ctl,WM_COMMAND,reloadOptions,0));
+    CHECK(PostMessageW(ctl,RegisterWindowMessageW(L"TaskbarCreated"),0,0));
+    Sleep(2300);
+    CHECK(!panel() && findTrayIcon(ctl,icon));
+    CHECK(PostMessageW(ctl,WM_COMMAND,resumeMonitor,0));
+    CHECK(waitUntil(panel));
+    CHECK(PostMessageW(ctl,trayCallback,point,MAKELPARAM(NIN_SELECT,trayId)));
+    CHECK(waitUntil([&]{return !panel();}));
+    CHECK(PostMessageW(ctl,trayCallback,point,MAKELPARAM(NIN_SELECT,trayId)));
+    CHECK(waitUntil(panel));
+    if (!panel()) PostMessageW(ctl,WM_COMMAND,resumeMonitor,0);
+    std::printf("menu opened=%d, paused/reloaded/resumed and left-click callback failures=%d\n",opened,failures);
+    Sleep(150);
+    live();
+}
+
 static void latency() {
     const auto bar = primaryBar();
     if (!bar.handle) { CHECK(false); return; }
@@ -368,7 +470,7 @@ static void sample() {
     Sensors sensors;
     Gpu gpu, reference;
     const auto bar = primaryBar();
-    const auto layout = bar.place(144, gpu.open());
+    const auto layout = bar.place(defaultLeftDip, gpu.open());
     reference.open(false);
     LARGE_INTEGER a{}, b{}, c{}, freq{};
     QueryPerformanceFrequency(&freq);
@@ -394,7 +496,15 @@ int wmain(int argc, wchar_t** argv) {
     SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     if (argc == 1) {
         calculations();
+        menuTests();
         renderTests();
+    } else if (!wcscmp(argv[1], L"--tray")) {
+        trayTest(false);
+    } else if (!wcscmp(argv[1], L"--tray-exit")) {
+        trayTest(true);
+    } else if (!wcscmp(argv[1], L"--tray-status")) {
+        RECT icon{};
+        CHECK(findTrayIcon(FindWindowW(controlClass,nullptr),icon));
     } else if (!wcscmp(argv[1], L"--live")) {
         live();
     } else if (!wcscmp(argv[1], L"--host")) {
@@ -419,11 +529,11 @@ int wmain(int argc, wchar_t** argv) {
     } else if (!wcscmp(argv[1], L"--sample")) {
         sample();
     } else if (!wcscmp(argv[1], L"--preview")) {
-        auto layout = fit(0,0,84,1337,168,144,true);
+        auto layout = fit(0,0,84,1337,168,defaultLeftDip,true);
         preview(L"preview.bmp", layout, false, {12,36,8,21,12500000,1200000,true});
         preview(L"preview-light.bmp", layout, true, {100,80,95,100,999900,100,true});
-        preview(L"preview-small.bmp", fit(0,0,48,600,96,144,true),false,{12,36,8,21,12500000,1200000,true});
-        preview(L"preview-compact.bmp", fit(0,0,84,1337,168,144,false),false,{12,36,8,21,12500000,1200000,true});
+        preview(L"preview-small.bmp", fit(0,0,48,600,96,defaultLeftDip,true),false,{12,36,8,21,12500000,1200000,true});
+        preview(L"preview-compact.bmp", fit(0,0,84,1337,168,defaultLeftDip,false),false,{12,36,8,21,12500000,1200000,true});
     } else return 2;
     std::printf("%d failure(s)\n",failures);
     return failures ? 1 : 0;
