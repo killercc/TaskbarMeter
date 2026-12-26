@@ -1,6 +1,9 @@
 #include "sensors.h"
+#include <psapi.h>
 #include "display.h"
 #include "tray.h"
+#include "resource.h"
+#include <commctrl.h>
 #include <dwmapi.h>
 #include "surface.h"
 #include "taskbar.h"
@@ -37,17 +40,21 @@ static void menuTests() {
             HMENU menu = makeTrayMenu(paused,startup);
             CHECK(menu);
             if (!menu) continue;
-            CHECK(GetMenuItemCount(menu) == 5);
+            CHECK(GetMenuItemCount(menu) == 6);
             CHECK(GetMenuItemID(menu,0) == (paused ? resumeMonitor : pauseMonitor));
             CHECK(GetMenuItemID(menu,1) == (enabled ? disableStartup : enableStartup));
-            CHECK(GetMenuItemID(menu,2) == reloadOptions);
-            CHECK(GetMenuState(menu,3,MF_BYPOSITION) & MF_SEPARATOR);
-            CHECK(GetMenuItemID(menu,4) == exitProgram);
+            CHECK(GetMenuItemID(menu,2) == adjustPosition);
+            CHECK(!!(GetMenuState(menu,2,MF_BYPOSITION) & MF_GRAYED) == paused);
+            CHECK(GetMenuItemID(menu,3) == reloadOptions);
+            CHECK(GetMenuState(menu,4,MF_BYPOSITION) & MF_SEPARATOR);
+            CHECK(GetMenuItemID(menu,5) == exitProgram);
             wchar_t label[64]{};
             CHECK(GetMenuStringW(menu,0,label,ARRAYSIZE(label),MF_BYPOSITION) > 0);
             CHECK(wcsstr(label,paused ? L"恢复监控" : L"暂停监控"));
             CHECK(GetMenuStringW(menu,1,label,ARRAYSIZE(label),MF_BYPOSITION) > 0);
             CHECK(wcsstr(label,enabled ? L"关闭自启" : L"开启自启"));
+            CHECK(GetMenuStringW(menu,2,label,ARRAYSIZE(label),MF_BYPOSITION) > 0);
+            CHECK(wcsstr(label,L"调整位置"));
             CHECK(DestroyMenu(menu));
         }
     }
@@ -112,14 +119,78 @@ static void calculations() {
     CHECK(!wcscmp(formatRate(false, 0).number, L"\u2014"));
 }
 
+static constexpr U64 GiB = 1ull << 30;
+
+static void diskTests() {
+    CHECK(DiskSpace{}.usage() == unknown);
+    CHECK((DiskSpace{101,100}.usage() == unknown));
+    CHECK((DiskSpace{0,GiB}.usage() == 100));
+    CHECK((DiskSpace{GiB,GiB}.usage() == 0));
+    CHECK((DiskSpace{1018 * GiB,1907 * GiB}.usage() == 47));
+    CHECK((DiskSpace{1ull << 59,1ull << 60}.usage() == 50));
+    const auto check = [](U64 bytes, const wchar_t* number, const wchar_t* unit) {
+        const auto q = formatSpace(bytes);
+        CHECK(!wcscmp(q.number, number) && !wcscmp(q.unit, unit));
+    };
+    check(0,L"0",L"B");
+    check(512,L"512",L"B");
+    check(1024,L"1.00",L"KB");
+    check(GiB / 2,L"512",L"MB");
+    check(GiB * 5 / 4,L"1.25",L"GB");
+    check(GiB * 32,L"32.0",L"GB");
+    check(GiB * 1018,L"1018",L"GB");
+    check(GiB * 1024 - 1,L"1.00",L"TB");
+    check(GiB * 1536,L"1.50",L"TB");
+    check(~U64{0},L"16.0",L"EB");
+}
+
+static void positionTests() {
+    Taskbar bar{nullptr, {0, 2076, 3840, 2160}, 1337, 168};
+    const auto plain = bar.positions(false, true);
+    const auto widgets = bar.positions(true, true);
+    CHECK(plain && plain.low == 0 && plain.high == 313);
+    CHECK(bar.positions(false,true,false).high == 437);
+    CHECK(plain.resolve(autoLeftDip) == 12 && plain.resolve(0) == 0);
+    CHECK(bar.place(plain.resolve(autoLeftDip),true).x == 21);
+    CHECK(widgets && widgets.resolve(autoLeftDip) == widgetsGap);
+    CHECK(widgets.resolve(0) == widgetsGap && widgets.resolve(200) == 200);
+    CHECK(plain.resolve(300) == 300 && plain.resolve(maxLeftDip) == plain.high);
+    bar.start = 950;
+    CHECK(bar.positions(false,true).resolve(300) < 300);
+    CHECK(bar.positions(true,true).high < plain.high);
+    bar.start = 0;
+    CHECK(!bar.positions(false,true));
+    for (int dpi : {96,120,144,168,192,216,240,288,384}) {
+        for (int height : {32,48}) for (bool weather : {false,true})
+        for (bool gpu : {false,true}) for (bool disk : {false,true}) {
+            bar.dpi = dpi;
+            bar.bounds = {-1920, 0, 1920, px(height,dpi)};
+            bar.start = bar.bounds.left + px(710,dpi);
+            const auto range = bar.positions(weather,gpu,disk);
+            CHECK(range);
+            if (!range) continue;
+            const auto right = bar.place(range.high,gpu,disk);
+            CHECK(right && right.gpu == gpu && right.disk == disk);
+            CHECK(right.x + right.width + px(edgeGap,dpi) <= bar.start);
+            CHECK(bar.bounds.left + px(range.high+1,dpi) + right.width + px(edgeGap,dpi) > bar.start);
+        }
+    }
+}
+
 static void renderTests() {
-    const auto local = fit(0, 2076, 84, 1337, 168, defaultLeftDip, true);
+    const auto local = fit(0, 2076, 84, 1337, 168, widgetsGap, true);
     CHECK(local && local.x == 308 && local.y == 2083 && local.gpu);
     // At 175% the Widgets button ends at x=277, well beyond its weather text.
     CHECK(local.x - 277 >= px(16, 168));
     CHECK(local.x + local.width + px(12, 168) <= 1337);
     CHECK(fit(0, 2076, 84, 1337, 168, 144, true).x == 252);
-    CHECK(local.width == 550 && local.height == 70);
+    CHECK(local.disk && local.width == 767 && local.height == 70);
+    CHECK(fit(0,2076,84,1337,168,widgetsGap,true,false).width == 550);
+    const auto narrow = fit(0,0,48,449,96,0,true);
+    CHECK(narrow.gpu && !narrow.disk && narrow.width == compactWidth + gpuColumn);
+    CHECK(fit(0,0,48,450,96,0,true).disk);
+    const auto noGpu = fit(0,0,48,400,96,0,false);
+    CHECK(!noGpu.gpu && noGpu.disk && noGpu.width == compactWidth + diskColumn);
     CHECK(!fit(0,0,48,0,96,144,true));
     CHECK(!fit(0,0,48,350,96,144,true));
     CHECK(!fit(0,0,20,900,96,144,true));
@@ -130,9 +201,9 @@ static void renderTests() {
     {
         Surface canvas;
         for (int dpi : {96, 120, 144, 168, 192, 216, 240, 288, 384}) {
-            for (bool gpu : {true, false}) for (bool light : {false, true}) {
-                const auto layout = fit(0, 0, px(48,dpi), 3000, dpi, 144, gpu);
-                CHECK(canvas.draw(layout, light, {100,80,95,100,999900,999999000,true}));
+            for (bool gpu : {true, false}) for (bool light : {false, true}) for (bool disk : {true,false}) {
+                const auto layout = fit(0, 0, px(48,dpi), 3000, dpi, 144, gpu, disk);
+                CHECK(canvas.draw(layout, light, {100,80,95,100,999900,999999000,true,{0,GiB}}));
                 if (!canvas.data()) continue;
                 unsigned covered = 0;
                 for (int i=0; i < layout.width * layout.height; ++i) {
@@ -163,6 +234,14 @@ static void renderTests() {
                 rates.down = 12500000;
                 CHECK(canvas.draw(layout, light, rates));
                 CHECK(sameTop() && !sameBottom());
+                rates.down = 0;
+                rates.disk = {1018 * GiB,1907 * GiB};
+                CHECK(canvas.draw(layout, light, rates));
+                CHECK(sameTop() == !disk && sameBottom() == !disk);
+                CHECK(fresh.draw(layout, light, rates));
+                rates.disk.available -= GiB;
+                CHECK(canvas.draw(layout, light, rates));
+                CHECK(sameTop() && sameBottom() == !disk);
             }
         }
     }
@@ -215,19 +294,30 @@ static bool meterAbove(HWND meterWindow, HWND tray) {
     return false;
 }
 
-// Limit comparisons to pixels inside our panel's static labels and arrows.
-// Text values are dynamic. Nothing from the desktop is stored on disk.
+// Compare the panel's static labels and arrows, plus C: values on request.
+// Nothing from the desktop is stored on disk.
 static U64 panelSignature = 0;
-static void checkInk(const Taskbar& bar, HWND window, const RECT& bounds) {
+static void checkInk(const Taskbar& bar, HWND window, const RECT& bounds, bool verifyDisk) {
     const int height = bounds.bottom - bounds.top;
     const int width = bounds.right - bounds.left;
-    const auto full = bar.place(0, true);
-    const bool gpu = width == full.width;
-    const auto box = bar.place(0, gpu);
+    Layout box;
+    for (bool gpu : {false,true}) for (bool disk : {false,true}) {
+        const auto candidate = bar.place(0, gpu, disk);
+        if (candidate.width == width) box = candidate;
+    }
     if (!box || box.height != height || width != box.width) { CHECK(false); return; }
+    const bool gpu = box.gpu;
+    Reading reading;
+    if (verifyDisk) {
+        Sensors sensors;
+        reading.disk = sensors.driveC(GetTickCount64());
+        CHECK(box.disk && reading.disk.usage() != unknown);
+        std::printf("C: available=%llu total=%llu used=%d%%\n",
+            reading.disk.available,reading.disk.total,reading.disk.usage());
+    }
     Surface expected;
     const bool lightThemeValue = lightTheme();
-    if (!expected.draw(box, lightThemeValue, {})) { CHECK(false); return; }
+    if (!expected.draw(box, lightThemeValue, reading)) { CHECK(false); return; }
     DwmFlush();
     HDC screen = GetDC(nullptr);
     HDC dc = CreateCompatibleDC(screen);
@@ -241,20 +331,24 @@ static void checkInk(const Taskbar& bar, HWND window, const RECT& bounds) {
     HBITMAP bmp = CreateDIBSection(dc, &bi, DIB_RGB_COLORS, reinterpret_cast<void**>(&color), nullptr, 0);
     const auto original = SelectObject(dc, bmp);
     unsigned ink = 0, matched = 0, hits = 0, blocked = 0;
+    unsigned diskInk = 0, diskMatched = 0;
     panelSignature = 0;
     if (bmp && color && BitBlt(dc,0,0,width,height,screen,bounds.left,bounds.top,SRCCOPY | CAPTUREBLT)) {
         GdiFlush();
         for (int i = 0; i < width * height; ++i) {
             const int x = i % width;
             const auto p = [&](int value){ return px(value,box.dpi); };
-            const int arrow = p(gpu ? 218 : 218 - gpuColumn);
+            const int arrow = p(box.networkIcon());
             if ((x >= p(33) && x < p(76)) || (gpu && x >= p(147) && x < p(184)) || x > arrow+p(10)) {
                 // A small fingerprint of high-contrast value pixels for --updates.
                 const int intensity = GetGValue(color[i]);
                 if (lightThemeValue ? intensity < 65 : intensity > 210)
                     panelSignature = panelSignature * 131 + i;
             }
-            if (x >= p(32) && !(gpu && x >= p(106) && x < p(146)) && abs(x-arrow) > p(6)) continue;
+            const bool diskLabel = box.disk && x >= p(box.diskLeft()) && x < p(box.diskLeft()+34);
+            const bool diskValue = verifyDisk && x >= p(box.diskLeft()+35) && x < p(box.diskLeft()+96);
+            if (x >= p(32) && !(gpu && x >= p(106) && x < p(146)) &&
+                !diskLabel && !diskValue && abs(x-arrow) > p(6)) continue;
             const DWORD mask = expected.data()[i], actual = color[i];
             if ((mask >> 24) != 255) continue;
             if (ink % 40 == 0) {
@@ -263,9 +357,13 @@ static void checkInk(const Taskbar& bar, HWND window, const RECT& bounds) {
                 if (hit == window || GetAncestor(hit, GA_ROOT) != bar.handle) ++blocked;
             }
             ++ink;
+            if (diskValue) ++diskInk;
             if (abs(int(GetRValue(mask))-int(GetRValue(actual))) < 12 &&
                 abs(int(GetGValue(mask))-int(GetGValue(actual))) < 12 &&
-                abs(int(GetBValue(mask))-int(GetBValue(actual))) < 12) ++matched;
+                abs(int(GetBValue(mask))-int(GetBValue(actual))) < 12) {
+                ++matched;
+                if (diskValue) ++diskMatched;
+            }
         }
     }
     SelectObject(dc,original);
@@ -275,9 +373,13 @@ static void checkInk(const Taskbar& bar, HWND window, const RECT& bounds) {
     std::printf("on-screen static ink %u/%u, passed through %u/%u\n",matched,ink,hits-blocked,hits);
     CHECK(ink > 0 && matched * 100 >= ink * 95);
     CHECK(hits > 0 && blocked == 0);
+    if (verifyDisk) {
+        std::printf("C: on-screen values %u/%u\n",diskMatched,diskInk);
+        CHECK(diskInk > 0 && diskMatched * 100 >= diskInk * 95);
+    }
 }
 
-static void live(bool requireChild = false) {
+static void live(bool requireChild = false, bool verifyDisk = false) {
     const Taskbar bar = primaryBar();
     if (!bar.handle) { CHECK(false); return; }
     std::printf("bar = (%ld, %ld, %ld, %ld), dpi = %d, start = %d\n",bar.bounds.left,
@@ -313,7 +415,7 @@ static void live(bool requireChild = false) {
     }
     std::printf("meter = (%ld, %ld, %ld, %ld), pid=%lu, child=%d topmost=%d style=%lx ex=%lx\n",
         box.left,box.top,box.right,box.bottom,pid,!!child,!!(extra & WS_EX_TOPMOST),style,extra);
-    checkInk(bar,window,box);
+    checkInk(bar,window,box,verifyDisk);
 }
 
 // The only window closed here is the meter's own child. Explorer is left intact.
@@ -371,14 +473,14 @@ static void occlusion() {
 }
 
 template<class Match>
-static bool waitUntil(Match match) {
+static bool waitUntil(Match match, U64 timeoutMs = 1500) {
     const auto start = GetTickCount64();
     do {
         MSG msg;
         while (PeekMessageW(&msg,nullptr,0,0,PM_REMOVE)) DispatchMessageW(&msg);
         if (match()) return true;
         Sleep(2);
-    } while (GetTickCount64() - start < 1500);
+    } while (GetTickCount64() - start < timeoutMs);
     return false;
 }
 
@@ -513,6 +615,102 @@ static void trayTest(bool exitAfter) {
     live();
 }
 
+// Exercise the real slider without writing to the running instance's INI.
+static void positionPreview() {
+    const Taskbar bar = primaryBar();
+    const HWND owner = FindWindowW(controlClass, nullptr);
+    const HWND panel = FindWindowExW(bar.handle, nullptr, panelClass, nullptr);
+    RECT original{};
+    if (!owner || !panel || !GetWindowRect(panel,&original) || GetLastActivePopup(owner) != owner) {
+        CHECK(false);
+        return;
+    }
+    const auto start = GetTickCount64();
+    CHECK(PostMessageW(owner,WM_COMMAND,adjustPosition,0));
+    HWND dialog = nullptr, slider = nullptr;
+    // Native dialog creation can take longer than the subsequent slider updates.
+    CHECK(waitUntil([&] {
+        dialog = GetLastActivePopup(owner);
+        if (!dialog || GetWindow(dialog,GW_OWNER) != owner || !IsWindowVisible(dialog)) return false;
+        slider = GetDlgItem(dialog,IDC_MARGIN);
+        return slider != nullptr;
+    },10000));
+    if (!slider) return;
+    std::printf("position dialog ready in %llu ms\n",GetTickCount64()-start);
+    const int low = static_cast<int>(SendMessageW(slider,TBM_GETRANGEMIN,0,0));
+    const int high = static_cast<int>(SendMessageW(slider,TBM_GETRANGEMAX,0,0));
+    const auto moved = [&](int x) {
+        return waitUntil([&] {
+            RECT current{};
+            return GetWindowRect(panel,&current) && current.left == x &&
+                current.right - current.left == original.right - original.left && current.right < bar.start;
+        });
+    };
+    const auto key = [&](UINT vk) {
+        CHECK(PostMessageW(slider,WM_KEYDOWN,vk,1));
+        CHECK(PostMessageW(slider,WM_KEYUP,vk,1));
+    };
+    if (high > low) {
+        key(VK_END);
+        CHECK(moved(bar.bounds.left + px(high,bar.dpi)));
+        key(VK_LEFT);
+        CHECK(moved(bar.bounds.left + px(high-1,bar.dpi)));
+        key(VK_HOME);
+        CHECK(moved(bar.bounds.left + px(low,bar.dpi)));
+    }
+    key(VK_ESCAPE);
+    CHECK(waitUntil([&] { return !IsWindow(dialog); }));
+    if (IsWindow(dialog)) PostMessageW(dialog, WM_CLOSE, 0, 0);
+    CHECK(moved(original.left));
+    std::printf("slider range=%d..%d DIP, restored x=%ld\n",low,high,original.left);
+}
+
+// Measure from another process so the monitor needs no instrumentation or polling.
+static void memoryTest(int seconds) {
+    DWORD pid = 0;
+    GetWindowThreadProcessId(FindWindowW(controlClass,nullptr),&pid);
+    HANDLE process = OpenProcess(PROCESS_QUERY_INFORMATION | PROCESS_VM_READ | SYNCHRONIZE,FALSE,pid);
+    if (!process) { CHECK(false); return; }
+    SIZE_T minimum = 0, maximum = 0;
+    DWORD flags = 0;
+    CHECK(GetProcessWorkingSetSizeEx(process,&minimum,&maximum,&flags));
+    CHECK((flags & QUOTA_LIMITS_HARDWS_MAX_ENABLE) && maximum == 960 * 1024);
+    // Layout of PROCESS_MEMORY_COUNTERS_EX2, also available with older SDK headers.
+    struct Counters : PROCESS_MEMORY_COUNTERS_EX {
+        SIZE_T privateWorkingSet;
+        ULONG64 sharedCommit;
+    } data{};
+    data.cb = sizeof(data);
+    HANDLE timer = CreateWaitableTimerExW(nullptr,nullptr,CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,TIMER_ALL_ACCESS);
+    LARGE_INTEGER due{};
+    due.QuadPart = -10000;
+    if (!timer || !SetWaitableTimer(timer,&due,2,nullptr,nullptr,FALSE)) {
+        CHECK(false);
+    } else {
+        const HANDLE handles[] = {process,timer};
+        SIZE_T peak = 0, total = 0, samples = 0;
+        DWORD initialFaults = 0;
+        const auto begin = GetTickCount64();
+        do {
+            if (!GetProcessMemoryInfo(process,reinterpret_cast<PROCESS_MEMORY_COUNTERS*>(&data),sizeof(data))) {
+                CHECK(false);
+                break;
+            }
+            if (!samples) initialFaults = data.PageFaultCount;
+            peak = std::max(peak,data.privateWorkingSet);
+            total += data.privateWorkingSet;
+            ++samples;
+            if (WaitForMultipleObjects(2,handles,FALSE,1000) != WAIT_OBJECT_0 + 1) { CHECK(false); break; }
+        } while (GetTickCount64() - begin < static_cast<U64>(seconds) * 1000);
+        std::printf("pid=%lu limit=%zu KiB, %zu samples in %llu ms, private WS mean/peak=%zu/%zu KiB, "
+            "private commit=%zu KiB, faults=%lu\n",pid,maximum/1024,samples,GetTickCount64()-begin,
+            samples ? total/samples/1024 : 0,peak/1024,data.PrivateUsage/1024,data.PageFaultCount-initialFaults);
+        CHECK(samples && peak && peak <= 1'000'000);
+    }
+    if (timer) CloseHandle(timer);
+    CloseHandle(process);
+}
+
 static void latency() {
     const auto bar = primaryBar();
     if (!bar.handle) { CHECK(false); return; }
@@ -536,7 +734,7 @@ static void sample() {
     Sensors sensors;
     Gpu gpu, reference;
     const auto bar = primaryBar();
-    const auto layout = bar.place(defaultLeftDip, gpu.open());
+    const auto layout = bar.place(widgetsEnabled() ? widgetsGap : edgeGap, gpu.open());
     reference.open(false);
     LARGE_INTEGER a{}, b{}, c{}, freq{};
     QueryPerformanceFrequency(&freq);
@@ -544,6 +742,7 @@ static void sample() {
         auto now = GetTickCount64();
         QueryPerformanceCounter(&a);
         Reading r = sensors.read(now);
+        if (layout.disk) r.disk = sensors.driveC(now);
         QueryPerformanceCounter(&b);
         if (layout.gpu) CHECK(gpu.sample(r,now));
         QueryPerformanceCounter(&c);
@@ -562,7 +761,9 @@ int wmain(int argc, wchar_t** argv) {
     SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     if (argc == 1) {
         calculations();
+        diskTests();
         menuTests();
+        positionTests();
         renderTests();
     } else if (!wcscmp(argv[1], L"--tray")) {
         trayTest(false);
@@ -575,6 +776,10 @@ int wmain(int argc, wchar_t** argv) {
         live();
     } else if (!wcscmp(argv[1], L"--host")) {
         hostTest();
+    } else if (!wcscmp(argv[1], L"--position")) {
+        positionPreview();
+    } else if (!wcscmp(argv[1], L"--memory")) {
+        memoryTest(argc > 2 ? std::clamp(_wtoi(argv[2]),1,3600) : 10);
     } else if (!wcscmp(argv[1], L"--latency")) {
         latency();
     } else if (!wcscmp(argv[1], L"--updates")) {
@@ -588,6 +793,8 @@ int wmain(int argc, wchar_t** argv) {
         std::printf("value pixels changed=%d\n",initial != panelSignature);
     } else if (!wcscmp(argv[1], L"--child")) {
         live(true);
+    } else if (!wcscmp(argv[1], L"--disk")) {
+        live(false,true);
     } else if (!wcscmp(argv[1], L"--reconnect")) {
         reconnect();
     } else if (!wcscmp(argv[1], L"--occlusion")) {
@@ -595,11 +802,13 @@ int wmain(int argc, wchar_t** argv) {
     } else if (!wcscmp(argv[1], L"--sample")) {
         sample();
     } else if (!wcscmp(argv[1], L"--preview")) {
-        auto layout = fit(0,0,84,1337,168,defaultLeftDip,true);
-        preview(L"preview.bmp", layout, false, {12,36,8,21,12500000,1200000,true});
-        preview(L"preview-light.bmp", layout, true, {100,80,95,100,999900,100,true});
-        preview(L"preview-small.bmp", fit(0,0,48,600,96,defaultLeftDip,true),false,{12,36,8,21,12500000,1200000,true});
-        preview(L"preview-compact.bmp", fit(0,0,84,1337,168,defaultLeftDip,false),false,{12,36,8,21,12500000,1200000,true});
+        auto layout = fit(0,0,84,1337,168,widgetsGap,true);
+        const Reading demo{12,36,8,21,12500000,1200000,true,{384 * GiB,1024 * GiB}};
+        preview(L"preview.bmp", layout, false, demo);
+        preview(L"preview-light.bmp", layout, true, {100,80,95,100,999900,100,true,{12 * GiB,512 * GiB}});
+        preview(L"preview-small.bmp", fit(0,0,48,640,96,widgetsGap,true),false,
+                {12,36,8,21,12500000,1200000,true,{1018 * GiB,1907 * GiB}});
+        preview(L"preview-compact.bmp", fit(0,0,84,1337,168,widgetsGap,false),false,demo);
     } else return 2;
     std::printf("%d failure(s)\n",failures);
     return failures ? 1 : 0;

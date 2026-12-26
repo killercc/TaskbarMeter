@@ -54,6 +54,17 @@ void Sensors::network(Reading& out, U64 now) {
     }
 }
 
+DiskSpace Sensors::driveC(U64 now) {
+    if (now >= nextDisk) {
+        ULARGE_INTEGER available{}, total{};
+        disk = {};
+        if (GetDiskFreeSpaceExW(L"C:\\", &available, &total, nullptr))
+            disk = {available.QuadPart, total.QuadPart};
+        nextDisk = now + 30000;
+    }
+    return disk;
+}
+
 Reading Sensors::read(U64 now) {
     Reading out;
     FILETIME idle{}, kernel{}, user{};

@@ -37,6 +37,8 @@ class Sensors {
     std::array<Link, 16> links{};
     unsigned count = 0;
     U64 nextScan = 0;
+    DiskSpace disk{};
+    U64 nextDisk = 0;
     CpuTimes lastCpu{};
     bool cpuPrimed = false;
     void scan(U64 now);
@@ -44,5 +46,6 @@ class Sensors {
 public:
     void reset();
     Reading read(U64 now);
+    DiskSpace driveC(U64 now);
 };
 } // namespace meter

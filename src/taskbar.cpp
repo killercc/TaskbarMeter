@@ -48,6 +48,15 @@ bool isFullscreen(HWND fg, HMONITOR monitor) {
            wcscmp(cls, L"Shell_TrayWnd");
 }
 
+bool widgetsEnabled() {
+    DWORD enabled = 1, size = sizeof(enabled);
+    const auto result = RegGetValueW(HKEY_CURRENT_USER,
+        L"Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\Advanced",
+        L"TaskbarDa", RRF_RT_REG_DWORD, nullptr, &enabled, &size);
+    // A missing value is the Windows default. Leave room for Widgets.
+    return result != ERROR_SUCCESS || enabled != 0;
+}
+
 bool lightTheme() {
     DWORD light = 0;
     DWORD size = sizeof(light);

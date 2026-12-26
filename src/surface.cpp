@@ -17,6 +17,8 @@ void Surface::release() {
     bitmap = nullptr;
     original = nullptr;
     label = number = nullptr;
+    digits.alpha.reset();
+    units.alpha.reset();
     pixels = nullptr;
     cells = {};
 }
@@ -56,8 +58,11 @@ void Surface::text(int left, int right, int row, const wchar_t* str, HFONT font,
     // GDI writes a grayscale coverage mask. Convert only this cell to BGRA.
     RECT clip{l, t, r, b};
     const HGDIOBJ old = SelectObject(dc, font);
-    DrawTextW(dc, str, -1, &clip, DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX |
-              (alignRight ? DT_RIGHT : DT_LEFT));
+    TEXTMETRICW metrics{};
+    GetTextMetricsW(dc, &metrics);
+    SetTextAlign(dc, alignRight ? TA_RIGHT : TA_LEFT);
+    ExtTextOutW(dc, alignRight ? r : l, t + (b - t - metrics.tmHeight) / 2, ETO_CLIPPED,
+                &clip, str, static_cast<UINT>(wcslen(str)), nullptr);
     SelectObject(dc, old);
     GdiFlush();
     for (int y = t; y < b; ++y) {
@@ -72,13 +77,76 @@ void Surface::text(int left, int right, int row, const wchar_t* str, HFONT font,
     }
 }
 
+// Render the changing characters once at the selected DPI. The hot path then
+// needs only the alpha masks, without paging in the font renderer for each cell.
+void Surface::cache(Glyphs& glyphs, HFONT font) {
+    const int count = static_cast<int>(wcslen(glyphs.chars));
+    if (count >= static_cast<int>(std::size(glyphs.edge))) return;
+    SIZE size{};
+    int fit = 0;
+    const auto old = SelectObject(dc, font);
+    const BOOL measured = GetTextExtentExPointW(dc, glyphs.chars, count, width, &fit,
+                                                glyphs.edge + 1, &size);
+    const int rows = p(20);
+    if (measured && fit == count && size.cx > 0 && size.cx <= width) {
+        glyphs.stride = size.cx;
+        glyphs.alpha.reset(new (std::nothrow) BYTE[rows * size.cx]);
+    }
+    if (glyphs.alpha) {
+        // Clip glyphs separately so subpixel antialiasing cannot bleed into a neighbour.
+        rect(0, 0, size.cx, rows, 0, 0);
+        for (int i = 0; i < count; ++i) {
+            RECT clip{glyphs.edge[i], 0, glyphs.edge[i + 1], rows};
+            ExtTextOutW(dc, clip.left, (rows - size.cy) / 2, ETO_CLIPPED,
+                        &clip, glyphs.chars + i, 1, nullptr);
+        }
+        GdiFlush();
+    }
+    SelectObject(dc, old);
+    if (!glyphs.alpha) return;
+    for (int y = 0; y < rows; ++y)
+        for (int x = 0; x < size.cx; ++x) {
+            const DWORD mask = pixels[y * width + x];
+            glyphs.alpha[y * size.cx + x] = static_cast<BYTE>(
+                (GetRValue(mask) + 2u * GetGValue(mask) + GetBValue(mask) + 2) / 4);
+        }
+}
+
+bool Surface::stamp(const Glyphs& glyphs, int left, int right, int row, const wchar_t* str,
+                    COLORREF color, bool alignRight) {
+    const int rows = row ? height - p(20) : p(20);
+    if (!glyphs.alpha || rows != p(20)) return false;
+    const int l = p(left), r = p(right), top = row ? p(20) : 0;
+    int pen = alignRight ? r : l;
+    rect(l, top, r, top + rows, 0, 0);
+    const int count = static_cast<int>(wcslen(str));
+    for (int i = 0; i < count; ++i) {
+        const auto found = wcschr(glyphs.chars, str[alignRight ? count-1-i : i]);
+        if (!found) return false;
+        const int* edges = glyphs.edge + (found - glyphs.chars);
+        const int advance = edges[1] - edges[0];
+        if (alignRight) pen -= advance;
+        for (int y = 0; y < rows; ++y) {
+            const BYTE* mask = glyphs.alpha.get() + y * glyphs.stride + edges[0];
+            DWORD* dst = pixels + (top + y) * width;
+            for (int x = std::max(pen,l); x < std::min(pen + advance,r); ++x) {
+                const BYTE a = mask[x - pen];
+                if (a) dst[x] = premultiply(color,a);
+            }
+        }
+        if (!alignRight) pen += advance;
+    }
+    return true;
+}
+
 void Surface::value(int index, int left, int right, int row, const wchar_t* str,
                     HFONT font, COLORREF color, bool rightAligned) {
     auto& c = cells[index];
     if (color == c.color && !wcscmp(c.text, str)) return;
     wcscpy_s(c.text, str);
     c.color = color;
-    text(left, right, row, str, font, color, rightAligned);
+    if (!stamp(font == number ? digits : units, left, right, row, str, color, rightAligned))
+        text(left, right, row, str, font, color, rightAligned);
     changed = true;
 }
 
@@ -88,6 +156,7 @@ bool Surface::create(const Layout& box, bool isLight) {
     height = box.height;
     dpi = box.dpi;
     gpu = box.gpu;
+    disk = box.disk;
     light = isLight;
     BITMAPINFO bi{};
     bi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
@@ -111,6 +180,8 @@ bool Surface::create(const Layout& box, bool isLight) {
     if (!label || !number || !original) { release(); return false; }
     SetBkMode(dc, TRANSPARENT);
     SetTextColor(dc, RGB(255,255,255));
+    cache(digits, number);
+    cache(units, label);
     std::fill_n(pixels, width * height, 0u);
     const auto muted = light ? RGB(67,74,83) : RGB(206,211,219);
     text(0, 32, 0, L"CPU", label, muted);
@@ -124,7 +195,13 @@ bool Surface::create(const Layout& box, bool isLight) {
         text(106, 146, 1, L"VRAM", label, muted);
         divider(198);
     }
-    const int icon = gpu ? 218 : 218 - gpuColumn;
+    if (disk) {
+        const int x = box.diskLeft();
+        text(x, x + 34, 0, L"C:", label, muted);
+        text(x, x + 34, 1, L"FREE", label, muted);
+        divider(x + diskColumn - 15);
+    }
+    const int icon = box.networkIcon();
     arrow(icon, 10, true, light ? RGB(0,113,84) : RGB(110,226,188));
     arrow(icon, 30, false, light ? RGB(0,93,162) : RGB(111,202,255));
     changed = true;
@@ -133,9 +210,8 @@ bool Surface::create(const Layout& box, bool isLight) {
 
 bool Surface::draw(const Layout& box, bool isLight, const Reading& sample) {
     if (!box) return false;
-    if (!pixels || dpi != box.dpi || gpu != box.gpu || light != isLight) {
-        if (!create(box, isLight)) return false;
-    }
+    const bool rebuild = !pixels || dpi != box.dpi || gpu != box.gpu || disk != box.disk || light != isLight;
+    if (rebuild && !create(box, isLight)) return false;
     const auto main = light ? RGB(25,28,34) : RGB(250,251,253);
     const auto muted = light ? RGB(67,74,83) : RGB(206,211,219);
     const auto amber = light ? RGB(155,75,0) : RGB(255,190,95);
@@ -152,11 +228,20 @@ bool Surface::draw(const Layout& box, bool isLight, const Reading& sample) {
         pct(2, 147, 184, sample.gpu);
         pct(3, 147, 184, sample.vram);
     }
-    const int offset = gpu ? 0 : gpuColumn;
+    if (disk && (rebuild || sample.disk.available != lastDisk.available || sample.disk.total != lastDisk.total)) {
+        const int x = box.diskLeft();
+        const int used = sample.disk.usage();
+        pct(8, x + 35, x + 94, used);
+        const auto space = used == unknown ? Quantity{L"\u2014"} : formatSpace(sample.disk.available);
+        value(9, x + 35, x + 71, 1, space.number, number, main, true);
+        value(10, x + 75, x + 96, 1, space.unit, label, muted, false);
+        lastDisk = sample.disk;
+    }
+    const int icon = box.networkIcon();
     for (int i = 0; i < 2; ++i) {
         const auto rate = formatRate(sample.connected, i == 0 ? sample.up : sample.down);
-        value(4 + i, 228 - offset, 273 - offset, i, rate.number, number, main, true);
-        value(6 + i, 278 - offset, 314 - offset, i, rate.unit, label, muted, false);
+        value(4 + i, icon + 10, icon + 55, i, rate.number, number, main, true);
+        value(6 + i, icon + 60, icon + 96, i, rate.unit, label, muted, false);
     }
     return true;
 }

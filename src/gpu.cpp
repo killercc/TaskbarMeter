@@ -26,7 +26,8 @@ class EngineQuery {
             auto result = PerfQueryCounterData(handle, header, static_cast<DWORD>(buffer.size()), &used);
             if (result == ERROR_NOT_ENOUGH_MEMORY || result == ERROR_MORE_DATA) {
                 if (used <= buffer.size() || used > 2 * 1024 * 1024) return nullptr;
-                buffer.resize(used + 16384);
+                // The previous query is disposable. Avoid copying it when growing.
+                std::vector<BYTE>(used + 4096).swap(buffer);
                 continue;
             }
             constexpr auto head = sizeof(PERF_DATA_HEADER) + sizeof(PERF_COUNTER_HEADER);
@@ -60,7 +61,7 @@ public:
             return false;
         swprintf_s(prefix, L"_luid_0x%08lX_0x%08lX_phys_0_eng_", static_cast<DWORD>(id.HighPart), id.LowPart);
         prefixLength = wcslen(prefix);
-        buffer.resize(128 * 1024);
+        buffer.resize(16 * 1024);
         last.reserve(128);
         current.reserve(128);
         return true;

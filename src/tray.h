@@ -9,7 +9,7 @@ constexpr UINT trayId = 1;
 constexpr UINT_PTR trayRetry = 2;
 enum TrayCommand : UINT {
     pauseMonitor = 101, resumeMonitor, reloadOptions, exitProgram,
-    enableStartup, disableStartup, startupProblem
+    enableStartup, disableStartup, startupProblem, adjustPosition
 };
 
 HMENU makeTrayMenu(bool paused, const StartupEntry& startup);

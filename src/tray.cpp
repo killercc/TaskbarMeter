@@ -59,6 +59,7 @@ HMENU makeTrayMenu(bool paused, const StartupEntry& startup) {
     if (!AppendMenuW(menu, MF_STRING, paused ? resumeMonitor : pauseMonitor,
                      paused ? L"恢复监控(&R)" : L"暂停监控(&P)") ||
         !AppendMenuW(menu, MF_STRING, action, label) ||
+        !AppendMenuW(menu, MF_STRING | (paused ? MF_GRAYED : 0), adjustPosition, L"调整位置(&M)…") ||
         !AppendMenuW(menu, MF_STRING, reloadOptions, L"重新加载配置(&L)") ||
         !AppendMenuW(menu, MF_SEPARATOR, 0, nullptr) ||
         !AppendMenuW(menu, MF_STRING, exitProgram, L"退出 TaskbarMeter(&X)")) {

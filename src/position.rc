@@ -1,0 +1,18 @@
+#pragma code_page(65001)
+#include <windows.h>
+#include <commctrl.h>
+#include "resource.h"
+
+IDD_POSITION DIALOGEX 0, 0, 242, 100
+STYLE DS_SETFONT | DS_MODALFRAME | WS_POPUP | WS_CAPTION | WS_SYSMENU
+CAPTION "调整位置"
+FONT 9, "Microsoft YaHei UI"
+BEGIN
+    LTEXT       "任务栏左边距", -1, 12, 10, 84, 12
+    RTEXT       "", IDC_DISTANCE, 96, 10, 134, 12
+    CONTROL     "", IDC_MARGIN, "msctls_trackbar32", TBS_HORZ | TBS_NOTICKS | WS_TABSTOP, 8, 26, 226, 19
+    LTEXT       "拖动滑块预览位置，按 ← 或 → 微调。", -1, 12, 48, 218, 12
+    PUSHBUTTON  "自动靠左(&A)", IDC_AUTO_LEFT, 12, 72, 66, 17
+    DEFPUSHBUTTON "保存", IDOK, 124, 72, 50, 17
+    PUSHBUTTON  "取消", IDCANCEL, 180, 72, 50, 17
+END

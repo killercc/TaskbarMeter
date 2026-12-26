@@ -2,6 +2,7 @@
 #include "display.h"
 #include "taskbar.h"
 #include "tray.h"
+#include "position.h"
 #include <wtsapi32.h>
 
 namespace {
@@ -11,8 +12,9 @@ HWND controller = nullptr;
 
 struct Options {
     int interval = 2000;
-    int left = defaultLeftDip;
+    Position position;
     bool gpu = true;
+    bool disk = true;
     bool embedded = true;
 
     void read() {
@@ -26,8 +28,9 @@ struct Options {
             return static_cast<int>(GetPrivateProfileIntW(L"Meter", key, fallback, path));
         };
         interval = std::clamp(setting(L"IntervalMs", 2000), 1000, 10000);
-        left = std::clamp(setting(L"LeftDip", defaultLeftDip), 0, 4096);
+        position.load(path);
         gpu = setting(L"GPU", 1) != 0;
+        disk = setting(L"Disk", 1) != 0;
         wchar_t mode[32]{};
         GetPrivateProfileStringW(L"Meter", L"Host", L"Child", mode, ARRAYSIZE(mode), path);
         embedded = _wcsicmp(mode, L"Overlay") != 0;
@@ -43,6 +46,7 @@ struct App {
     bool light = false, locked = false, off = false, suspended = false;
     bool visible = false, failedGpu = false;
     bool userPaused = false;
+    bool widgets = true;
     UINT taskbarCreated = 0;
     UINT armedMs = 0;
     U64 nextSample = 0, nextGpu = 0;
@@ -58,6 +62,7 @@ struct App {
     }
 
     void pause(bool sleep) {
+        options.position.setRange({});
         if (visible) {
             display.publish({});
             visible = false;
@@ -71,6 +76,7 @@ struct App {
 
     void configure() {
         options.read();
+        widgets = widgetsEnabled();
         light = lightTheme();
         if (!options.gpu) graphics.close();
         nextGpu = nextSample = 0;
@@ -96,14 +102,22 @@ struct App {
             return;
         }
         const auto now = GetTickCount64();
-        Layout box = bar.place(options.left, options.gpu);
+        // Some Explorer builds don't broadcast a settings change for Widgets.
+        // Recheck on the existing sampling tick, never on each slider movement.
+        if (!event || !visible) widgets = widgetsEnabled();
+        PositionRange bounds;
+        const auto place = [&](bool gpu) {
+            bounds = bar.positions(widgets, gpu, options.disk);
+            return bounds ? bar.place(bounds.resolve(options.position.value()), gpu, options.disk) : Layout{};
+        };
+        Layout box = place(options.gpu);
         if (!box) { pause(false); return; }
         if (!box.gpu) graphics.reset();
         if (box.gpu && !graphics.available() && now >= nextGpu) {
             if (!graphics.open()) nextGpu = now + 300000;
             nextSample = 0;
         }
-        if (box.gpu && !graphics.available()) box = bar.place(options.left, false);
+        if (box.gpu && !graphics.available()) box = place(false);
 
         LASTINPUTINFO input{sizeof(input), 0};
         const bool idle = GetLastInputInfo(&input) &&
@@ -116,7 +130,7 @@ struct App {
                 if (failedGpu) {
                     graphics.close();
                     nextGpu = now + 60000;
-                    box = bar.place(options.left, false);
+                    box = place(false);
                 }
                 failedGpu = true;
             } else {
@@ -125,6 +139,8 @@ struct App {
             nextSample = now + interval;
         }
 
+        if (box.disk) last.disk = sensors.driveC(now);
+        options.position.setRange(bounds);
         display.publish({bar.handle, box, last, light, options.embedded});
         visible = true;
         schedule(static_cast<UINT>(interval));
@@ -153,6 +169,12 @@ LRESULT CALLBACK windowProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         case enableStartup:
         case disableStartup:
         case startupProblem: app.tray.changeStartup(LOWORD(wp)); break;
+        case adjustPosition:
+            if (!app.userPaused) {
+                app.update(true);
+                app.options.position.show(hwnd);
+            }
+            break;
         case reloadOptions: PostMessageW(hwnd, reload, 0, 0); break;
         case exitProgram: PostMessageW(hwnd, WM_CLOSE, 0, 0); break;
         }
@@ -162,6 +184,8 @@ LRESULT CALLBACK windowProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         if (wp == trayRetry) app.tray.show(hwnd, app.userPaused);
         return 0;
     case WM_SETTINGCHANGE:
+        app.widgets = widgetsEnabled();
+        [[fallthrough]];
     case WM_THEMECHANGED:
         app.light = lightTheme();
         [[fallthrough]];
@@ -214,6 +238,11 @@ LRESULT CALLBACK windowProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
 } // namespace
 
 int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR args, int) {
+    // Windows only exposes a hard limit for the entire resident working set.
+    // Leave some headroom below the 1 MB private working set target.
+    if (!SetProcessWorkingSetSizeEx(GetCurrentProcess(), 64 * 1024, 960 * 1024,
+            QUOTA_LIMITS_HARDWS_MIN_DISABLE | QUOTA_LIMITS_HARDWS_MAX_ENABLE))
+        return static_cast<int>(GetLastError());
     SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     const bool stop = !_wcsicmp(args, L"/exit");
     const bool show = !_wcsicmp(args, L"/show");
@@ -250,6 +279,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR args, int) {
     app.update(false);
     MSG msg{};
     while (GetMessageW(&msg, nullptr, 0, 0) > 0) {
+        if (HWND dialog = app.options.position.window(); dialog && IsDialogMessageW(dialog, &msg)) continue;
         TranslateMessage(&msg);
         DispatchMessageW(&msg);
     }
