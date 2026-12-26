@@ -49,11 +49,16 @@ HICON statusIcon(int size, bool paused) {
 }
 } // namespace
 
-HMENU makeTrayMenu(bool paused) {
+HMENU makeTrayMenu(bool paused, const StartupEntry& startup) {
     HMENU menu = CreatePopupMenu();
     if (!menu) return nullptr;
+    bool enabled = false;
+    const bool available = startup.read(enabled) == ERROR_SUCCESS;
+    const UINT action = !available ? startupProblem : enabled ? disableStartup : enableStartup;
+    const auto label = !available ? L"自启设置不可用(&A)…" : enabled ? L"关闭自启(&A)" : L"开启自启(&A)";
     if (!AppendMenuW(menu, MF_STRING, paused ? resumeMonitor : pauseMonitor,
                      paused ? L"恢复监控(&R)" : L"暂停监控(&P)") ||
+        !AppendMenuW(menu, MF_STRING, action, label) ||
         !AppendMenuW(menu, MF_STRING, reloadOptions, L"重新加载配置(&L)") ||
         !AppendMenuW(menu, MF_SEPARATOR, 0, nullptr) ||
         !AppendMenuW(menu, MF_STRING, exitProgram, L"退出 TaskbarMeter(&X)")) {
@@ -61,6 +66,23 @@ HMENU makeTrayMenu(bool paused) {
         return nullptr;
     }
     return menu;
+}
+
+void Tray::changeStartup(UINT action) const {
+    bool enabled = false;
+    const StartupEntry entry;
+    const LSTATUS status = action == startupProblem ? entry.read(enabled)
+                                                    : entry.set(action == enableStartup);
+    if (status == ERROR_SUCCESS) return;
+    wchar_t message[256]{};
+    if (status == ERROR_ALREADY_EXISTS) {
+        wcscpy_s(message, L"已有其他命令使用 TaskbarMeter 自启项，已保留原设置。请检查是否有其他版本开启了自启。");
+    } else if (status == ERROR_FILENAME_EXCED_RANGE) {
+        wcscpy_s(message, L"程序路径过长，无法设置自启。请将程序移至路径较短的文件夹。");
+    } else {
+        swprintf_s(message, L"无法更改当前用户的登录自启设置（Windows 错误 %ld）。", status);
+    }
+    MessageBoxW(owner, message, L"TaskbarMeter", MB_OK | MB_ICONWARNING);
 }
 
 NOTIFYICONDATAW Tray::identity() const {
@@ -120,7 +142,7 @@ void Tray::handle(WPARAM wp, LPARAM lp, bool paused) {
     if (event != contextEvent) return;
     POINT pos{GET_X_LPARAM(wp), GET_Y_LPARAM(wp)};
     if (!version4 || (pos.x == -1 && pos.y == -1)) GetCursorPos(&pos);
-    HMENU menu = makeTrayMenu(paused);
+    HMENU menu = makeTrayMenu(paused, StartupEntry{});
     if (!menu) return;
     menuOpen = true;
     SetForegroundWindow(owner);

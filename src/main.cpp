@@ -150,6 +150,9 @@ LRESULT CALLBACK windowProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         switch (LOWORD(wp)) {
         case pauseMonitor: app.setPaused(true); break;
         case resumeMonitor: app.setPaused(false); break;
+        case enableStartup:
+        case disableStartup:
+        case startupProblem: app.tray.changeStartup(LOWORD(wp)); break;
         case reloadOptions: PostMessageW(hwnd, reload, 0, 0); break;
         case exitProgram: PostMessageW(hwnd, WM_CLOSE, 0, 0); break;
         }

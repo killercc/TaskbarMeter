@@ -13,21 +13,70 @@ static int failures = 0;
 #define CHECK(test) do { if (!(test)) { std::printf("FAIL line %d: %s\n", __LINE__, #test); ++failures; } } while(false)
 
 static void menuTests() {
-    const DWORD before = GetGuiResources(GetCurrentProcess(), GR_USEROBJECTS);
-    for (const bool paused : {false, true}) {
-        HMENU menu = makeTrayMenu(paused);
-        CHECK(menu);
-        if (!menu) return;
-        CHECK(GetMenuItemCount(menu) == 4);
-        CHECK(GetMenuItemID(menu,0) == (paused ? resumeMonitor : pauseMonitor));
-        CHECK(GetMenuItemID(menu,1) == reloadOptions);
-        CHECK(GetMenuState(menu,2,MF_BYPOSITION) & MF_SEPARATOR);
-        CHECK(GetMenuItemID(menu,3) == exitProgram);
-        wchar_t label[64]{};
-        CHECK(GetMenuStringW(menu,0,label,ARRAYSIZE(label),MF_BYPOSITION) > 0);
-        CHECK(wcsstr(label,paused ? L"恢复监控" : L"暂停监控"));
-        CHECK(DestroyMenu(menu));
+    // Test the same registry code as the tray without adding a real login entry.
+    wchar_t key[128]{};
+    swprintf_s(key,L"Software\\TaskbarMeterTests-%lu-%llu",GetCurrentProcessId(),GetTickCount64());
+    HKEY temp = nullptr;
+    DWORD disposition = 0;
+    const auto result = RegCreateKeyExW(HKEY_CURRENT_USER,key,0,nullptr,REG_OPTION_VOLATILE,
+        KEY_QUERY_VALUE | KEY_SET_VALUE,nullptr,&temp,&disposition);
+    if (result != ERROR_SUCCESS || disposition != REG_CREATED_NEW_KEY) {
+        CHECK(false);
+        if (temp) RegCloseKey(temp);
+        return;
     }
+    const StartupEntry startup{key};
+    bool state = true;
+    CHECK(startup.read(state) == ERROR_SUCCESS && !state);
+    const DWORD before = GetGuiResources(GetCurrentProcess(), GR_USEROBJECTS);
+    for (const bool enabled : {false, true}) {
+        CHECK(startup.set(enabled) == ERROR_SUCCESS);
+        CHECK(startup.set(enabled) == ERROR_SUCCESS);
+        CHECK(startup.read(state) == ERROR_SUCCESS && state == enabled);
+        for (const bool paused : {false, true}) {
+            HMENU menu = makeTrayMenu(paused,startup);
+            CHECK(menu);
+            if (!menu) continue;
+            CHECK(GetMenuItemCount(menu) == 5);
+            CHECK(GetMenuItemID(menu,0) == (paused ? resumeMonitor : pauseMonitor));
+            CHECK(GetMenuItemID(menu,1) == (enabled ? disableStartup : enableStartup));
+            CHECK(GetMenuItemID(menu,2) == reloadOptions);
+            CHECK(GetMenuState(menu,3,MF_BYPOSITION) & MF_SEPARATOR);
+            CHECK(GetMenuItemID(menu,4) == exitProgram);
+            wchar_t label[64]{};
+            CHECK(GetMenuStringW(menu,0,label,ARRAYSIZE(label),MF_BYPOSITION) > 0);
+            CHECK(wcsstr(label,paused ? L"恢复监控" : L"暂停监控"));
+            CHECK(GetMenuStringW(menu,1,label,ARRAYSIZE(label),MF_BYPOSITION) > 0);
+            CHECK(wcsstr(label,enabled ? L"关闭自启" : L"开启自启"));
+            CHECK(DestroyMenu(menu));
+        }
+    }
+    wchar_t exe[MAX_PATH]{}, command[MAX_PATH+1]{};
+    CHECK(GetModuleFileNameW(nullptr,exe,ARRAYSIZE(exe)));
+    DWORD bytes = sizeof(command);
+    CHECK(RegGetValueW(temp,nullptr,L"TaskbarMeter",RRF_RT_REG_SZ,nullptr,command,&bytes) == ERROR_SUCCESS);
+    wchar_t expected[MAX_PATH + 16]{};
+    swprintf_s(expected,L"\"%ls\" /show",exe);
+    CHECK(!wcscmp(command,expected));
+    CHECK(startup.set(false) == ERROR_SUCCESS);
+    CHECK(startup.read(state) == ERROR_SUCCESS && !state);
+    constexpr wchar_t other[] = L"\"C:\\Another copy\\TaskbarMeter.exe\" /show";
+    CHECK(RegSetValueExW(temp,L"TaskbarMeter",0,REG_SZ,
+        reinterpret_cast<const BYTE*>(other),sizeof(other)) == ERROR_SUCCESS);
+    CHECK(startup.set(true) == ERROR_ALREADY_EXISTS);
+    CHECK(startup.set(false) == ERROR_ALREADY_EXISTS);
+    HMENU menu = makeTrayMenu(false,startup);
+    if (menu) {
+        CHECK(GetMenuItemID(menu,1) == startupProblem);
+        CHECK(DestroyMenu(menu));
+    } else {
+        CHECK(false);
+    }
+    bytes = sizeof(command);
+    CHECK(RegGetValueW(temp,nullptr,L"TaskbarMeter",RRF_RT_REG_SZ,nullptr,command,&bytes) == ERROR_SUCCESS);
+    CHECK(!wcscmp(command,other));
+    CHECK(RegCloseKey(temp) == ERROR_SUCCESS);
+    CHECK(RegDeleteKeyW(HKEY_CURRENT_USER,key) == ERROR_SUCCESS);
     CHECK(GetGuiResources(GetCurrentProcess(), GR_USEROBJECTS) <= before + 1);
 }
 
