@@ -125,8 +125,8 @@ bool Surface::create(const Layout& box, bool isLight) {
         divider(198);
     }
     const int icon = gpu ? 218 : 218 - gpuColumn;
-    arrow(icon, 10, false, light ? RGB(0,93,162) : RGB(111,202,255));
-    arrow(icon, 30, true, light ? RGB(0,113,84) : RGB(110,226,188));
+    arrow(icon, 10, true, light ? RGB(0,113,84) : RGB(110,226,188));
+    arrow(icon, 30, false, light ? RGB(0,93,162) : RGB(111,202,255));
     changed = true;
     return true;
 }
@@ -154,7 +154,7 @@ bool Surface::draw(const Layout& box, bool isLight, const Reading& sample) {
     }
     const int offset = gpu ? 0 : gpuColumn;
     for (int i = 0; i < 2; ++i) {
-        const auto rate = formatRate(sample.connected, i ? sample.up : sample.down);
+        const auto rate = formatRate(sample.connected, i == 0 ? sample.up : sample.down);
         value(4 + i, 228 - offset, 273 - offset, i, rate.number, number, main, true);
         value(6 + i, 278 - offset, 314 - offset, i, rate.unit, label, muted, false);
     }

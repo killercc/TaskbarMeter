@@ -146,6 +146,23 @@ static void renderTests() {
                 Surface fresh;
                 CHECK(fresh.draw(layout, light, {1,2,3,4,0,1,true}));
                 CHECK(!memcmp(fresh.data(), canvas.data(), layout.width * layout.height * 4));
+                // Upload changes only the upper row, download only the lower row.
+                const int split = layout.width * px(20, dpi);
+                const auto sameTop = [&] {
+                    return std::equal(canvas.data(), canvas.data() + split, fresh.data());
+                };
+                const auto sameBottom = [&] {
+                    return std::equal(canvas.data() + split, canvas.data() + layout.width * layout.height,
+                                      fresh.data() + split);
+                };
+                Reading rates{1,2,3,4,0,1,true};
+                rates.up = 1200000;
+                CHECK(canvas.draw(layout, light, rates));
+                CHECK(!sameTop() && sameBottom());
+                rates.up = 1;
+                rates.down = 12500000;
+                CHECK(canvas.draw(layout, light, rates));
+                CHECK(sameTop() && !sameBottom());
             }
         }
     }
