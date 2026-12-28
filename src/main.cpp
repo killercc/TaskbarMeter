@@ -96,8 +96,7 @@ struct App {
     void update(bool event) {
         if (userPaused || locked || off || suspended) { pause(true); return; }
         const auto bar = primaryBar();
-        if (!bar.handle || isFullscreen(GetForegroundWindow(),
-                MonitorFromWindow(bar.handle, MONITOR_DEFAULTTONEAREST))) {
+        if (!bar.handle || isFullscreen(GetForegroundWindow(), bar.handle)) {
             pause(false);
             return;
         }

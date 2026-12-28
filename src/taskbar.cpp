@@ -31,10 +31,10 @@ Taskbar primaryBar() {
     return bar;
 }
 
-bool isFullscreen(HWND fg, HMONITOR monitor) {
-    if (!fg || IsIconic(fg) || !IsWindowVisible(fg) ||
-        MonitorFromWindow(fg, MONITOR_DEFAULTTONULL) != monitor)
-        return false;
+bool isFullscreen(HWND fg, HWND taskbar) {
+    if (!fg || fg == taskbar || IsIconic(fg) || !IsWindowVisible(fg)) return false;
+    const auto monitor = MonitorFromWindow(taskbar, MONITOR_DEFAULTTONEAREST);
+    if (MonitorFromWindow(fg, MONITOR_DEFAULTTONULL) != monitor) return false;
     MONITORINFO info{};
     info.cbSize = sizeof(info);
     RECT r{};
@@ -44,6 +44,14 @@ bool isFullscreen(HWND fg, HMONITOR monitor) {
         return false;
     wchar_t cls[128]{};
     GetClassNameW(fg, cls, ARRAYSIZE(cls));
+    // Win11 group thumbnails take focus through a monitor-sized XAML host.
+    // Only exclude Explorer's host, so real fullscreen apps still pause sampling.
+    if (!wcscmp(cls, L"XamlExplorerHostIslandWindow")) {
+        DWORD shellPid = 0, foregroundPid = 0;
+        GetWindowThreadProcessId(taskbar, &shellPid);
+        GetWindowThreadProcessId(fg, &foregroundPid);
+        if (shellPid && foregroundPid == shellPid) return false;
+    }
     return wcscmp(cls, L"Progman") && wcscmp(cls, L"WorkerW") &&
            wcscmp(cls, L"Shell_TrayWnd");
 }

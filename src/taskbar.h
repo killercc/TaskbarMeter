@@ -30,7 +30,7 @@ struct Taskbar {
 };
 
 Taskbar primaryBar();
-bool isFullscreen(HWND foreground, HMONITOR monitor);
+bool isFullscreen(HWND foreground, HWND taskbar);
 bool lightTheme();
 bool widgetsEnabled();
 } // namespace meter

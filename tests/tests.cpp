@@ -484,6 +484,40 @@ static bool waitUntil(Match match, U64 timeoutMs = 1500) {
     return false;
 }
 
+// Reproduce the monitor-sized preview host without focusing or covering the desktop.
+static void fullscreenTests() {
+    const auto instance = GetModuleHandleW(nullptr);
+    WNDCLASSW cls{};
+    cls.hInstance = instance;
+    cls.lpfnWndProc = DefWindowProcW;
+    cls.lpszClassName = L"XamlExplorerHostIslandWindow";
+    if (!RegisterClassW(&cls)) { CHECK(false); return; }
+    const auto makeWindow = [&](const wchar_t* name, int height) {
+        return CreateWindowExW(WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | WS_EX_TRANSPARENT | WS_EX_LAYERED,
+            name, L"", WS_POPUP, 0, 0, GetSystemMetrics(SM_CXSCREEN), height,
+            nullptr, nullptr, instance, nullptr);
+    };
+    const auto bar = makeWindow(L"STATIC", 48);
+    const auto preview = makeWindow(cls.lpszClassName, GetSystemMetrics(SM_CYSCREEN));
+    const auto app = makeWindow(L"STATIC", GetSystemMetrics(SM_CYSCREEN));
+    CHECK(bar && preview && app);
+    if (bar && preview && app) {
+        for (HWND window : {preview,app}) {
+            if (!SetLayeredWindowAttributes(window,0,0,LWA_ALPHA)) { CHECK(false); continue; }
+            CHECK(SetWindowPos(window,HWND_BOTTOM,0,0,0,0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW));
+            CHECK(IsWindowVisible(window));
+        }
+        CHECK(!isFullscreen(preview,bar));
+        CHECK(isFullscreen(app,bar));
+        // A matching class in an unrelated process is still a fullscreen window.
+        if (auto shell = FindWindowW(L"Shell_TrayWnd",nullptr))
+            CHECK(isFullscreen(preview,shell));
+    }
+    for (HWND window : {preview,app,bar}) if (window) DestroyWindow(window);
+    CHECK(UnregisterClassW(cls.lpszClassName,instance));
+}
+
 // Offscreen test parents exercise native clipping and lifetime rules without
 // hiding, moving, restarting, or injecting input into the user's shell.
 static void hostTest() {
@@ -775,6 +809,7 @@ int wmain(int argc, wchar_t** argv) {
     } else if (!wcscmp(argv[1], L"--live")) {
         live();
     } else if (!wcscmp(argv[1], L"--host")) {
+        fullscreenTests();
         hostTest();
     } else if (!wcscmp(argv[1], L"--position")) {
         positionPreview();
